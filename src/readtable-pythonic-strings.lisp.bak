@@ -1,0 +1,90 @@
+(defpackage :cl-sexp-parser.readtables.pythonic-strings
+  (:use :cl :cl-sexp-parser)
+  (:import-from :cl-sexp-parser.readtables.standard
+                #:standard-readtable)
+  (:export #:pythonic-string-readtable))
+
+(in-package :cl-sexp-parser.readtables.pythonic-strings)
+
+;;;; Pythonic string syntax readtable implementation
+;;;; Based on pythonic-string-reader by Yury Sulsky
+;;;; Supports triple quotes (""") and quadruple quotes ("""") for multiline strings
+
+(defclass pythonic-string-readtable (standard-readtable)
+  ()
+  (:documentation "Readtable supporting Python-style triple/quadruple quoted strings"))
+
+(defun read-pythonic-multiline-string (state)
+  "Read Python-style multiline string with triple or quadruple quotes"
+  (let* ((stream (parser-state-stream state))
+         (start-pos (current-position state))
+         (start-offset (parser-state-offset state)))
+
+    ;; We've already read the first quote, check for second quote
+    (when (not (char= #\" (peek-char-safe stream)))
+      ;; Not a multiline string, fall back to standard string parsing
+      (return-from read-pythonic-multiline-string
+        (cl-sexp-parser::read-string-literal state)))
+
+    ;; Read second quote
+    (read-char-safe stream)
+    (advance-position state #\")
+
+    ;; Check for third quote
+    (unless (char= #\" (peek-char-safe stream))
+      ;; Empty string case: ""
+      (let* ((end-pos (current-position state))
+             (content (extract-content (parser-state-input-string state)
+                                       start-offset
+                                       (parser-state-offset state))))
+        (return-from read-pythonic-multiline-string
+          (make-token-node :string content "" start-pos end-pos))))
+
+    ;; Read third quote
+    (read-char-safe stream)
+    (advance-position state #\")
+
+    ;; Check for optional fourth quote (quadruple quote mode)
+    (let* ((quadruple-quotes (when (char= #\" (peek-char-safe stream))
+                               (read-char-safe stream)
+                               (advance-position state #\")
+                               t))
+           (quote-count (if quadruple-quotes 4 3)))
+      
+      ;; Read content until we find closing quotes
+      (let ((content-string (make-array 0 :element-type 'character :fill-pointer 0 :adjustable t)))
+        (loop
+          (let ((char (read-char-safe stream)))
+            (when (null char)
+              (error 'parsing-error
+                     :message (format nil "Unterminated pythonic string literal~@[ (readtable: ~A)~]"
+                                      (parser-state-current-readtable state))
+                     :position start-pos))
+            
+            (advance-position state char)
+            (vector-push-extend char content-string)
+            
+            ;; Check for closing quotes
+            (when (and (>= (length content-string) quote-count)
+                       (loop for i from (- (length content-string) quote-count) below (length content-string)
+                             always (char= (aref content-string i) #\")))
+              ;; Found closing quotes - remove them from content
+              (setf (fill-pointer content-string) (- (length content-string) quote-count))
+              (let* ((end-pos (current-position state))
+                     (raw-content (extract-content (parser-state-input-string state)
+                                                   start-offset
+                                                   (parser-state-offset state)))
+                     (string-content (copy-seq content-string))
+                     (metadata (list :pythonic t :quotes quote-count)))
+                (return-from read-pythonic-multiline-string
+                  (make-token-node :pythonic-string raw-content string-content start-pos end-pos
+                                   :metadata metadata))))))))))
+
+;;;; Only override double quote processing - inherit everything else from standard-readtable
+
+;; Double quote - enhanced for pythonic strings
+(defmethod read-macro-character ((rt pythonic-string-readtable) (char (eql #\")) state)
+  (read-pythonic-multiline-string state))
+
+;; Register the pythonic-string readtable with the correct name
+(define-readtable-class ":pythonic-string-syntax" 'pythonic-string-readtable)
